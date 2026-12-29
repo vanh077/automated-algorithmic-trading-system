@@ -1,0 +1,14 @@
+{
+  "symbol": "XAUUSD",
+  "entry_timeframe": "M15",
+  "htf_timeframe": "H4",
+  "lot_size": 0.01,
+  "reward_risk_ratio": 2.0,
+  "protected_swing_length": 5,
+  "require_htf_reversal": true,
+  "require_fvg": false,
+  "deviation_points": 20,
+  "magic_number": 20261229,
+  "poll_seconds": 60,
+  "dry_run": true
+}
