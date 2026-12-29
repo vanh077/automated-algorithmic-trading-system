@@ -1,0 +1,300 @@
+//@version=5
+// ============================================================================
+// Fractal Model — A+ Entry Checklist Indicator
+// Built from 5 Fractal videos:
+//   1. Stop Trading 9:30 Before You Watch This (New York Open)
+//   2. A+ Entry Checklist - Fractal Model
+//   3. The Only Trading Strategy You Need For 2027 (daily model)
+//   4. When To Take Profit Using SMT
+//   5. How To Use SMT Divergence - Fractal Model
+//
+// Checklist coded here:
+//   [1] Daily bias from Candle 2 / Candle 3 closures (daily wick forms first)
+//   [2] Intraday reversal on 4H / 1H into the bias
+//   [3] Higher-timeframe Candle 2 closure at a point of interest (FVG)
+//   [4] Lower-timeframe Change in State of Delivery (CISD)
+//   [5] Entry in Candle 3 on a new protected swing, stop beyond it, 2R target
+//   [+] 9:30 NY open rules: no 5m entries before open, 10:00 HTF candle marker
+//   [+] SMT divergence vs correlated assets (NQ / ES / YM) for confluence
+//       and SMT take-profit alerts
+//
+// NOTE: This is an educational checklist tool, not financial advice.
+// Bias / reversal / CISD are rule-based approximations of discretionary
+// concepts — always confirm on the chart before trading.
+// ============================================================================
+indicator("Fractal A+ Entry Checklist", shorttitle="Fractal A+", overlay=true,
+     max_labels_count=500, max_lines_count=500, max_boxes_count=500)
+
+// ----------------------------- Inputs --------------------------------------
+grpBias   = "1) Daily Bias"
+useBias   = input.bool(true,  "Require daily bias", group=grpBias)
+wickPct   = input.float(30,   "Daily wick formed if wick >= % of range", minval=0, maxval=90, group=grpBias)
+
+grpEntry  = "2) Entry Checklist"
+htf       = input.timeframe("240", "Higher timeframe (Candle 2 closure)", group=grpEntry)
+swingLen  = input.int(5, "Protected swing length", minval=2, maxval=20, group=grpEntry)
+rr        = input.float(2.0, "Target (R multiple)", minval=0.5, step=0.5, group=grpEntry)
+showFVG   = input.bool(true, "Show Fair Value Gaps (POI)", group=grpEntry)
+fvgExtend = input.int(50, "FVG extend bars", minval=5, maxval=300, group=grpEntry)
+
+grpOpen   = "3) 9:30 New York Open"
+useOpen   = input.bool(true, "Apply 9:30 open rules", group=grpOpen)
+nyTz      = input.string("America/New_York", "Session timezone", group=grpOpen)
+
+grpSMT    = "4) SMT Divergence"
+useSMT    = input.bool(true, "Use SMT confluence / exits", group=grpSMT)
+sym1      = input.symbol("CME_MINI:NQ1!", "Correlated asset 1", group=grpSMT)
+sym2      = input.symbol("CME_MINI:ES1!", "Correlated asset 2", group=grpSMT)
+sym3      = input.symbol("CBOT_MINI:YM1!", "Correlated asset 3", group=grpSMT)
+smtLen    = input.int(20, "SMT lookback bars", minval=5, maxval=100, group=grpSMT)
+
+grpVis    = "Display"
+showTable = input.bool(true, "Show checklist table", group=grpVis)
+showLines = input.bool(true, "Show entry / stop / target lines", group=grpVis)
+
+// ----------------------------- Helpers -------------------------------------
+f_candleDir(_o, _c) => _c > _o ? 1 : _c < _o ? -1 : 0
+
+// ------------------- [1] Daily bias (Candle 2/3 closures) ------------------
+// Candle 2 = yesterday's daily candle, Candle 3 = today's forming candle.
+// Bullish bias: Candle 2 closed up, or Candle 3 is closing back above
+// Candle 2's open after forming a lower wick (wick formed first).
+[dOpen, dHigh, dLow, dClose, dOpen1, dClose1] = request.security(syminfo.tickerid, "D",
+     [open, high, low, close, open[1], close[1]], lookahead=barmerge.lookahead_off)
+
+dRange     = math.max(dHigh - dLow, syminfo.mintick)
+lowerWick  = (math.min(dOpen, dClose) - dLow) / dRange * 100
+upperWick  = (dHigh - math.max(dOpen, dClose)) / dRange * 100
+wickFormedBull = lowerWick >= wickPct
+wickFormedBear = upperWick >= wickPct
+
+c2Dir = f_candleDir(dOpen1, dClose1)
+biasBull = (c2Dir == 1 and dClose >= dOpen1) or (wickFormedBull and dClose > dOpen)
+biasBear = (c2Dir == -1 and dClose <= dOpen1) or (wickFormedBear and dClose < dOpen)
+bias = biasBull and not biasBear ? 1 : biasBear and not biasBull ? -1 : 0
+
+// ------------------- [2] Intraday reversal (4H / 1H) -----------------------
+// Reversal = HTF candle closes back through the prior HTF candle's open
+// in the bias direction after sweeping its extreme.
+f_reversal(_tf) =>
+    [o, h, l, c, o1, h1, l1] = request.security(syminfo.tickerid, _tf,
+         [open, high, low, close, open[1], high[1], low[1]])
+    bull = l < l1 and c > o1
+    bear = h > h1 and c < o1
+    [bull, bear]
+
+[rev4Bull, rev4Bear] = f_reversal("240")
+[rev1Bull, rev1Bear] = f_reversal("60")
+reversalBull = rev4Bull or rev1Bull
+reversalBear = rev4Bear or rev1Bear
+
+// ---------------- [3] HTF Candle 2 closure at POI (FVG) --------------------
+// Bullish FVG: low[0] > high[2]. Bearish FVG: high[0] < low[2].
+bullFVG = low > high[2]
+bearFVG = high < low[2]
+
+var float lastBullFVGTop = na
+var float lastBullFVGBot = na
+var float lastBearFVGTop = na
+var float lastBearFVGBot = na
+if bullFVG
+    lastBullFVGTop := low
+    lastBullFVGBot := high[2]
+if bearFVG
+    lastBearFVGTop := low[2]
+    lastBearFVGBot := high
+
+inBullPOI = not na(lastBullFVGTop) and low <= lastBullFVGTop and close >= lastBullFVGBot
+inBearPOI = not na(lastBearFVGTop) and high >= lastBearFVGBot and close <= lastBearFVGTop
+
+// HTF Candle 2 closure direction (last closed HTF candle)
+[htfOpen1, htfClose1] = request.security(syminfo.tickerid, htf, [open[1], close[1]])
+htfC2Bull = htfClose1 > htfOpen1
+htfC2Bear = htfClose1 < htfOpen1
+
+poiBull = htfC2Bull and inBullPOI
+poiBear = htfC2Bear and inBearPOI
+
+// ---------------------- [4] CISD (lower timeframe) -------------------------
+// Change in State of Delivery: price closes through the open of the last
+// opposing candle (series) that delivered price into the POI.
+var float lastDownOpen = na
+var float lastUpOpen   = na
+if close < open
+    lastDownOpen := open
+if close > open
+    lastUpOpen := open
+
+cisdBull = not na(lastDownOpen) and ta.crossover(close, lastDownOpen)
+cisdBear = not na(lastUpOpen)   and ta.crossunder(close, lastUpOpen)
+
+// ------------------- [5] Protected swing (Candle 3 entry) ------------------
+ph = ta.pivothigh(high, swingLen, swingLen)
+pl = ta.pivotlow(low, swingLen, swingLen)
+
+var float protHigh = na
+var float protLow  = na
+if not na(ph)
+    protHigh := ph
+if not na(pl)
+    protLow := pl
+
+breakBull = not na(protHigh) and ta.crossover(close, protHigh)
+breakBear = not na(protLow)  and ta.crossunder(close, protLow)
+
+// ------------------------- 9:30 NY open rules ------------------------------
+nyHour   = hour(time, nyTz)
+nyMinute = minute(time, nyTz)
+minsNY   = nyHour * 60 + nyMinute
+is930    = minsNY == 570            // 09:30
+is1000   = minsNY == 600            // 10:00 new HTF candle
+preOpen  = minsNY < 570 and minsNY >= 420   // 07:00-09:30 window
+tfMins   = timeframe.in_seconds() / 60
+// Rule: no entries on <15m before the open (5m traps you pre-open)
+openBlocked = useOpen and preOpen and tfMins < 15
+
+bgcolor(useOpen and is930 ? color.new(color.orange, 85) : na, title="9:30 NY Open")
+bgcolor(useOpen and is1000 ? color.new(color.blue, 88) : na, title="10:00 HTF Candle")
+plotshape(useOpen and is930, title="9:30 Open marker", style=shape.diamond,
+     location=location.top, color=color.orange, size=size.tiny, text="9:30")
+plotshape(useOpen and is1000, title="10:00 marker", style=shape.diamond,
+     location=location.top, color=color.blue, size=size.tiny, text="10:00")
+
+// --------------------------- SMT divergence --------------------------------
+// Simple SMT: chart asset makes a new extreme, correlated asset does not.
+f_extremes(_sym) =>
+    [h, l] = request.security(_sym, timeframe.period, [high, low])
+    [h, l]
+
+[h1s, l1s] = f_extremes(sym1)
+[h2s, l2s] = f_extremes(sym2)
+[h3s, l3s] = f_extremes(sym3)
+
+newHigh      = high >= ta.highest(high, smtLen)[1]
+newLow       = low  <= ta.lowest(low, smtLen)[1]
+s1NewHigh    = h1s >= ta.highest(h1s, smtLen)[1]
+s2NewHigh    = h2s >= ta.highest(h2s, smtLen)[1]
+s3NewHigh    = h3s >= ta.highest(h3s, smtLen)[1]
+s1NewLow     = l1s <= ta.lowest(l1s, smtLen)[1]
+s2NewLow     = l2s <= ta.lowest(l2s, smtLen)[1]
+s3NewLow     = l3s <= ta.lowest(l3s, smtLen)[1]
+
+// Bearish SMT (reversal): we make new high, at least one correlated doesn't
+smtBear = useSMT and newHigh and (not s1NewHigh or not s2NewHigh or not s3NewHigh)
+// Bullish SMT (reversal): we make new low, at least one correlated doesn't
+smtBull = useSMT and newLow and (not s1NewLow or not s2NewLow or not s3NewLow)
+// Double SMT: two correlated assets diverge
+smtBearDouble = useSMT and newHigh and ((not s1NewHigh ? 1 : 0) + (not s2NewHigh ? 1 : 0) + (not s3NewHigh ? 1 : 0) >= 2)
+smtBullDouble = useSMT and newLow  and ((not s1NewLow ? 1 : 0) + (not s2NewLow ? 1 : 0) + (not s3NewLow ? 1 : 0) >= 2)
+
+plotshape(smtBull, title="Bullish SMT", style=shape.triangleup,
+     location=location.belowbar, color=color.teal, size=size.small, text="SMT")
+plotshape(smtBear, title="Bearish SMT", style=shape.triangledown,
+     location=location.abovebar, color=color.maroon, size=size.small, text="SMT")
+
+// --------------------------- A+ Entry signals ------------------------------
+biasOkBull = not useBias or bias == 1
+biasOkBear = not useBias or bias == -1
+
+longSignal  = biasOkBull and reversalBull and poiBull and cisdBull and breakBull and not openBlocked
+shortSignal = biasOkBear and reversalBear and poiBear and cisdBear and breakBear and not openBlocked
+
+// Continuation entry: bias + CISD + protected swing break (no fresh reversal)
+longCont  = biasOkBull and cisdBull and breakBull and not openBlocked and not longSignal
+shortCont = biasOkBear and cisdBear and breakBear and not openBlocked and not shortSignal
+
+plotshape(longSignal, title="A+ Long", style=shape.labelup, location=location.belowbar,
+     color=color.green, textcolor=color.white, size=size.normal, text="A+ LONG")
+plotshape(shortSignal, title="A+ Short", style=shape.labeldown, location=location.abovebar,
+     color=color.red, textcolor=color.white, size=size.normal, text="A+ SHORT")
+plotshape(longCont, title="Continuation Long", style=shape.triangleup, location=location.belowbar,
+     color=color.new(color.green, 40), size=size.small, text="CONT")
+plotshape(shortCont, title="Continuation Short", style=shape.triangledown, location=location.abovebar,
+     color=color.new(color.red, 40), size=size.small, text="CONT")
+
+// ----------------- Entry / Stop / 2R target lines --------------------------
+var line entryLine = na
+var line stopLine  = na
+var line tgtLine   = na
+var label tradeLbl = na
+
+var float tradeEntry = na
+var float tradeStop  = na
+var bool  tradeLong  = true
+var bool  newTrade   = false
+
+if longSignal or longCont
+    tradeEntry := close
+    tradeStop  := protLow
+    tradeLong  := true
+    newTrade   := true
+if shortSignal or shortCont
+    tradeEntry := close
+    tradeStop  := protHigh
+    tradeLong  := false
+    newTrade   := true
+
+if newTrade and showLines and not na(tradeStop)
+    risk = math.abs(tradeEntry - tradeStop)
+    tgt  = tradeLong ? tradeEntry + risk * rr : tradeEntry - risk * rr
+    line.delete(entryLine)
+    line.delete(stopLine)
+    line.delete(tgtLine)
+    label.delete(tradeLbl)
+    entryLine := line.new(bar_index, tradeEntry, bar_index + 30, tradeEntry,
+         color=color.gray, style=line.style_dashed)
+    stopLine := line.new(bar_index, tradeStop, bar_index + 30, tradeStop, color=color.red)
+    tgtLine  := line.new(bar_index, tgt, bar_index + 30, tgt, color=color.green)
+    tradeLbl := label.new(bar_index + 30, tgt,
+         (tradeLong ? "LONG" : "SHORT") + "  Entry " + str.tostring(tradeEntry, format.mintick) +
+         "\nStop " + str.tostring(tradeStop, format.mintick) +
+         "\nTarget " + str.tostring(rr) + "R " + str.tostring(tgt, format.mintick),
+         style=tradeLong ? label.style_label_down : label.style_label_up,
+         color=color.new(color.black, 20), textcolor=color.white, size=size.small)
+    newTrade := false
+
+// ------------------------------ FVG boxes ----------------------------------
+if showFVG and bullFVG
+    box.new(bar_index - 2, low, bar_index + fvgExtend, high[2],
+         border_color=color.new(color.teal, 40), bgcolor=color.new(color.teal, 88))
+if showFVG and bearFVG
+    box.new(bar_index - 2, low[2], bar_index + fvgExtend, high,
+         border_color=color.new(color.maroon, 40), bgcolor=color.new(color.maroon, 88))
+
+// --------------------------- Checklist table -------------------------------
+var table tbl = table.new(position.top_right, 3, 9, bgcolor=color.new(color.black, 15),
+     border_width=1, border_color=color.new(color.gray, 50))
+
+f_row(_r, _name, _bull, _bear) =>
+    table.cell(tbl, 0, _r, _name, text_color=color.white, text_size=size.small)
+    table.cell(tbl, 1, _r, _bull ? "✓" : "—",
+         text_color=_bull ? color.lime : color.gray, text_size=size.small)
+    table.cell(tbl, 2, _r, _bear ? "✓" : "—",
+         text_color=_bear ? color.red : color.gray, text_size=size.small)
+
+if showTable and barstate.islast
+    table.cell(tbl, 0, 0, "Fractal A+ Checklist", text_color=color.yellow, text_size=size.small)
+    table.cell(tbl, 1, 0, "LONG", text_color=color.lime, text_size=size.small)
+    table.cell(tbl, 2, 0, "SHORT", text_color=color.red, text_size=size.small)
+    f_row(1, "1 Daily bias", bias == 1, bias == -1)
+    f_row(2, "2 Intraday reversal", reversalBull, reversalBear)
+    f_row(3, "3 HTF C2 closure @ POI", poiBull, poiBear)
+    f_row(4, "4 CISD", cisdBull, cisdBear)
+    f_row(5, "5 Protected swing break", breakBull, breakBear)
+    f_row(6, "SMT confluence", smtBull or smtBullDouble, smtBear or smtBearDouble)
+    f_row(7, "9:30 rule OK", not openBlocked, not openBlocked)
+    table.cell(tbl, 0, 8, openBlocked ? "⚠ Pre-open: use 15m+" : "Session OK",
+         text_color=openBlocked ? color.orange : color.white, text_size=size.small)
+    table.merge_cells(tbl, 0, 8, 2, 8)
+
+// -------------------------------- Alerts -----------------------------------
+alertcondition(longSignal, "Fractal A+ Long", "A+ LONG checklist complete on {{ticker}} ({{interval}})")
+alertcondition(shortSignal, "Fractal A+ Short", "A+ SHORT checklist complete on {{ticker}} ({{interval}})")
+alertcondition(longCont, "Fractal Continuation Long", "Continuation LONG on {{ticker}} ({{interval}})")
+alertcondition(shortCont, "Fractal Continuation Short", "Continuation SHORT on {{ticker}} ({{interval}})")
+alertcondition(smtBull, "Bullish SMT", "Bullish SMT divergence on {{ticker}} — reversal confluence / cover shorts")
+alertcondition(smtBear, "Bearish SMT", "Bearish SMT divergence on {{ticker}} — reversal confluence / take profit on longs")
+alertcondition(smtBullDouble, "Double Bullish SMT", "DOUBLE bullish SMT on {{ticker}}")
+alertcondition(smtBearDouble, "Double Bearish SMT", "DOUBLE bearish SMT on {{ticker}}")
+alertcondition(useOpen and is930, "9:30 NY Open", "9:30 New York open — opening volatility, let high/low form")
+alertcondition(useOpen and is1000, "10:00 HTF Candle", "10:00 NY — new higher-timeframe candle")
